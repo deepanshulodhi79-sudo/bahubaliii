@@ -8,6 +8,9 @@ function sanitizeHeaderValue(value) {
   return value.replace(/[\r\n"]/g, "").trim();
 }
 
+// Har email ke beech thoda delay dene ke liye helper
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 export async function POST(req) {
   let transporter;
 
@@ -23,76 +26,45 @@ export async function POST(req) {
     } = body ?? {};
 
     if (
-      typeof senderName !== "string" ||
-      typeof senderEmail !== "string" ||
-      typeof appPassword !== "string" ||
-      typeof recipients !== "string" ||
-      typeof subject !== "string" ||
-      typeof message !== "string" ||
-      !senderName.trim() ||
-      !senderEmail.trim() ||
-      !appPassword.trim() ||
-      !recipients.trim() ||
-      !subject.trim() ||
-      !message.trim()
+      !senderName?.trim() ||
+      !senderEmail?.trim() ||
+      !appPassword?.trim() ||
+      !recipients?.trim() ||
+      !subject?.trim() ||
+      !message?.trim()
     ) {
       return Response.json(
-        {
-          success: false,
-          error: "Please fill all fields.",
-        },
+        { success: false, error: "Please fill all fields." },
         { status: 400 }
       );
     }
 
     const cleanSenderEmail = senderEmail.trim().toLowerCase();
-    if (!EMAIL_REGEX.test(cleanSenderEmail)) {
-      return Response.json(
-        {
-          success: false,
-          error: "Please enter a valid sender email address.",
-        },
-        { status: 400 }
-      );
-    }
+    const cleanPassword = appPassword.replace(/\s+/g, "");
+    const safeSenderName = sanitizeHeaderValue(senderName);
+    const safeSubject = sanitizeHeaderValue(subject);
 
-    const rawList = [
+    const validRecipients = [
       ...new Set(
         recipients
           .split(/[\n,;]+/)
-          .map((email) => email.trim().toLowerCase())
-          .filter(Boolean)
+          .map((e) => e.trim().toLowerCase())
+          .filter((e) => EMAIL_REGEX.test(e))
       ),
     ];
 
-    const validRecipients = rawList.filter((email) => EMAIL_REGEX.test(email));
-    const invalidRecipients = rawList.filter((email) => !EMAIL_REGEX.test(email));
-
     if (validRecipients.length === 0) {
       return Response.json(
-        {
-          success: false,
-          error: "No valid recipient email addresses found.",
-          invalidRecipients,
-        },
+        { success: false, error: "No valid recipient email addresses found." },
         { status: 400 }
       );
     }
 
-    const safeSenderName = sanitizeHeaderValue(senderName);
-    const safeSubject = sanitizeHeaderValue(subject);
-    const cleanPassword = appPassword.replace(/\s+/g, "");
-
+    // Ek hi connection reuse karein (burst parallel connections avoid karein)
     transporter = nodemailer.createTransport({
       host: "smtp.gmail.com",
       port: 465,
       secure: true,
-      pool: true,
-      maxConnections: 3,
-      maxMessages: 20,
-      connectionTimeout: 10000,
-      greetingTimeout: 10000,
-      socketTimeout: 15000,
       auth: {
         user: cleanSenderEmail,
         pass: cleanPassword,
@@ -101,48 +73,58 @@ export async function POST(req) {
 
     await transporter.verify();
 
-    const results = await Promise.allSettled(
-      validRecipients.map((recipient) =>
-        transporter.sendMail({
+    let sent = 0;
+    const errors = [];
+
+    // Promise.allSettled ke bajay ek-ek karke delay ke saath bhejein
+    for (let i = 0; i < validRecipients.length; i++) {
+      const recipient = validRecipients[i];
+      const plainText = message.trim();
+
+      // Plain text ke saath clean HTML version bhi bhejein
+      const htmlBody = `
+        <div style="font-family: Arial, sans-serif; font-size: 15px; line-height: 1.6; color: #222;">
+          ${plainText.replace(/\n/g, "<br />")}
+        </div>
+      `;
+
+      try {
+        await transporter.sendMail({
           from: `"${safeSenderName}" <${cleanSenderEmail}>`,
+          replyTo: cleanSenderEmail,
           to: recipient,
           subject: safeSubject,
-          text: message.trim(),
-        })
-      )
-    );
-
-    const errors = [];
-    let sent = 0;
-
-    results.forEach((result, index) => {
-      if (result.status === "fulfilled") {
+          text: plainText,
+          html: htmlBody,
+          headers: {
+            "X-Priority": "3",
+          },
+        });
         sent += 1;
-      } else {
+      } catch (err) {
         errors.push({
-          recipient: validRecipients[index],
-          reason: result.reason?.message || "Delivery failed",
+          recipient,
+          reason: err?.message || "Delivery failed",
         });
       }
-    });
 
-    const failed = results.length - sent;
+      // Har email ke baad 1.5 - 2.5 second ka random gap (bot behavior kam dikhega)
+      if (i < validRecipients.length - 1) {
+        const delay = 1500 + Math.floor(Math.random() * 1000);
+        await sleep(delay);
+      }
+    }
 
     return Response.json({
       success: sent > 0,
       sent,
-      failed,
-      invalidRecipients,
+      failed: validRecipients.length - sent,
       errors,
     });
   } catch (error) {
     console.error("SEND ERROR:", error);
-
     return Response.json(
-      {
-        success: false,
-        error: error?.message || "Failed to send email.",
-      },
+      { success: false, error: error?.message || "Failed to send email." },
       { status: 500 }
     );
   } finally {

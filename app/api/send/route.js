@@ -1,7 +1,18 @@
 import nodemailer from "nodemailer";
 
+export const runtime = "nodejs";
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function sanitizeHeaderValue(value) {
+  return value.replace(/[\r\n"]/g, "").trim();
+}
+
 export async function POST(req) {
+  let transporter;
+
   try {
+    const body = await req.json();
     const {
       senderName,
       senderEmail,
@@ -9,15 +20,21 @@ export async function POST(req) {
       recipients,
       subject,
       message,
-    } = await req.json();
+    } = body ?? {};
 
     if (
-      !senderName ||
-      !senderEmail ||
-      !appPassword ||
-      !recipients ||
-      !subject ||
-      !message
+      typeof senderName !== "string" ||
+      typeof senderEmail !== "string" ||
+      typeof appPassword !== "string" ||
+      typeof recipients !== "string" ||
+      typeof subject !== "string" ||
+      typeof message !== "string" ||
+      !senderName.trim() ||
+      !senderEmail.trim() ||
+      !appPassword.trim() ||
+      !recipients.trim() ||
+      !subject.trim() ||
+      !message.trim()
     ) {
       return Response.json(
         {
@@ -28,51 +45,95 @@ export async function POST(req) {
       );
     }
 
-    const recipientList = [
+    const cleanSenderEmail = senderEmail.trim().toLowerCase();
+    if (!EMAIL_REGEX.test(cleanSenderEmail)) {
+      return Response.json(
+        {
+          success: false,
+          error: "Please enter a valid sender email address.",
+        },
+        { status: 400 }
+      );
+    }
+
+    const rawList = [
       ...new Set(
         recipients
-          .split(/[\n,]+/)
-          .map((email) => email.trim())
+          .split(/[\n,;]+/)
+          .map((email) => email.trim().toLowerCase())
           .filter(Boolean)
       ),
     ];
 
-    const transporter = nodemailer.createTransport({
+    const validRecipients = rawList.filter((email) => EMAIL_REGEX.test(email));
+    const invalidRecipients = rawList.filter((email) => !EMAIL_REGEX.test(email));
+
+    if (validRecipients.length === 0) {
+      return Response.json(
+        {
+          success: false,
+          error: "No valid recipient email addresses found.",
+          invalidRecipients,
+        },
+        { status: 400 }
+      );
+    }
+
+    const safeSenderName = sanitizeHeaderValue(senderName);
+    const safeSubject = sanitizeHeaderValue(subject);
+    const cleanPassword = appPassword.replace(/\s+/g, "");
+
+    transporter = nodemailer.createTransport({
       host: "smtp.gmail.com",
       port: 465,
       secure: true,
       pool: true,
-      maxConnections: 5,
+      maxConnections: 3,
       maxMessages: 20,
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 15000,
       auth: {
-        user: senderEmail.trim(),
-        pass: appPassword.trim(),
+        user: cleanSenderEmail,
+        pass: cleanPassword,
       },
     });
 
+    await transporter.verify();
+
     const results = await Promise.allSettled(
-      recipientList.map((recipient) =>
+      validRecipients.map((recipient) =>
         transporter.sendMail({
-          from: `"${senderName.trim()}" <${senderEmail.trim()}>`,
+          from: `"${safeSenderName}" <${cleanSenderEmail}>`,
           to: recipient,
-          subject: subject.trim(),
+          subject: safeSubject,
           text: message.trim(),
         })
       )
     );
 
-    const sent = results.filter(
-      (result) => result.status === "fulfilled"
-    ).length;
+    const errors = [];
+    let sent = 0;
+
+    results.forEach((result, index) => {
+      if (result.status === "fulfilled") {
+        sent += 1;
+      } else {
+        errors.push({
+          recipient: validRecipients[index],
+          reason: result.reason?.message || "Delivery failed",
+        });
+      }
+    });
 
     const failed = results.length - sent;
 
-    transporter.close();
-
     return Response.json({
-      success: true,
+      success: sent > 0,
       sent,
       failed,
+      invalidRecipients,
+      errors,
     });
   } catch (error) {
     console.error("SEND ERROR:", error);
@@ -80,9 +141,13 @@ export async function POST(req) {
     return Response.json(
       {
         success: false,
-        error: error.message || "Failed to send email.",
+        error: error?.message || "Failed to send email.",
       },
       { status: 500 }
     );
+  } finally {
+    if (transporter) {
+      transporter.close();
+    }
   }
 }
